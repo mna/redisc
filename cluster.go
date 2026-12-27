@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -269,7 +270,11 @@ func (c *Cluster) getClusterSlots(addr string) ([]slotMapping, error) {
 			if _, err = redis.Scan(nodes, &addr, &port); err != nil {
 				return nil, err
 			}
-			sm.nodes = append(sm.nodes, addr+":"+strconv.Itoa(port))
+			// JoinHostPort expects an unbracketed IPv6 address.
+			if strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]") {
+				addr = addr[1 : len(addr)-1]
+			}
+			sm.nodes = append(sm.nodes, net.JoinHostPort(addr, strconv.Itoa(port)))
 		}
 
 		m = append(m, sm)

@@ -426,6 +426,32 @@ func testClusterRefreshStartWithReplica(t *testing.T, ports []string) {
 	}
 }
 
+func TestClusterRefreshNodeAddresses(t *testing.T) {
+	s := redistest.StartMockServer(t, func(string, ...string) interface{} {
+		return resp.Array{resp.Array{
+			int64(0), int64(HashSlots - 1),
+			resp.Array{"2001:db8::1", int64(7000)},
+			resp.Array{"::1", int64(7001)},
+			resp.Array{"127.0.0.1", int64(7002)},
+			resp.Array{"redis.example.org", int64(7003)},
+			resp.Array{"[2001:db8::2]", int64(7004)},
+		}}
+	})
+	defer s.Close()
+
+	c := &Cluster{StartupNodes: []string{s.Addr}}
+	defer c.Close()
+
+	require.NoError(t, c.Refresh())
+	assert.Equal(t, []string{
+		"[2001:db8::1]:7000",
+		"[::1]:7001",
+		"127.0.0.1:7002",
+		"redis.example.org:7003",
+		"[2001:db8::2]:7004",
+	}, c.mapping[0])
+}
+
 func TestClusterRefreshAllFail(t *testing.T) {
 	s := redistest.StartMockServer(t, func(cmd string, args ...string) interface{} {
 		return resp.Error("nope")
