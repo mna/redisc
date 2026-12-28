@@ -383,3 +383,26 @@ func TestIsRedisError(t *testing.T) {
 	assert.False(t, IsCrossSlot(err), "ERR")
 	assert.False(t, IsTryAgain(err), "ERR")
 }
+
+func TestIPv6Redirects(t *testing.T) {
+	c := &Conn{boundAddr: "[::1]:19000"}
+	for _, typ := range []string{"MOVED", "ASK"} {
+		for addr, want := range map[string]string{
+			"::1:19002":          "[::1]:19002",
+			"2001:db8::a:6379":   "[2001:db8::a]:6379",
+			"[::1]:19002":        "[::1]:19002",
+			"127.0.0.1:6379":     "127.0.0.1:6379",
+			"redis.example:6379": "redis.example:6379",
+			":19002":             ":19002",
+		} {
+			err := redis.Error(typ + " 12182 " + addr)
+			re := ParseRedir(err)
+			require.NotNil(t, re)
+			assert.Equal(t, want, re.Addr)
+			assert.Equal(t, err.Error(), re.Error())
+			if addr == ":19002" {
+				assert.Equal(t, "[::1]:19002", c.parseRedir(err).Addr)
+			}
+		}
+	}
+}
