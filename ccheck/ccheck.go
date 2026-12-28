@@ -207,7 +207,7 @@ func createPool(addr string, opts ...redis.DialOption) (*redis.Pool, error) {
 		Dial: func() (redis.Conn, error) {
 			return redis.Dial("tcp", addr, opts...)
 		},
-		TestOnBorrow: func(c redis.Conn, t time.Time) error {
+		TestOnBorrow: func(c redis.Conn, _ time.Time) error {
 			_, err := c.Do("PING")
 			return err
 		},

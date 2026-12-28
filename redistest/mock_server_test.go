@@ -9,7 +9,7 @@ import (
 )
 
 func TestMockServer(t *testing.T) {
-	s := StartMockServer(t, func(cmd string, args ...string) interface{} {
+	s := StartMockServer(t, func(cmd string, _ ...string) interface{} {
 		return cmd
 	})
 	defer s.Close()

@@ -95,7 +95,7 @@ func testEachNodeNone(t *testing.T, _ []string) {
 
 	// no known node
 	var count int
-	err := c.EachNode(false, func(addr string, conn redis.Conn) error {
+	err := c.EachNode(false, func(string, redis.Conn) error {
 		count++
 		return nil
 	})
@@ -106,7 +106,7 @@ func testEachNodeNone(t *testing.T, _ []string) {
 
 	// no known replica
 	count = 0
-	err = c.EachNode(true, func(addr string, conn redis.Conn) error {
+	err = c.EachNode(true, func(string, redis.Conn) error {
 		count++
 		return nil
 	})
@@ -160,7 +160,7 @@ func testEachNodeSome(t *testing.T, ports []string) {
 
 	// no known replica
 	count = 0
-	err = c.EachNode(true, func(addr string, conn redis.Conn) error {
+	err = c.EachNode(true, func(string, redis.Conn) error {
 		count++
 		return nil
 	})
@@ -187,7 +187,7 @@ func testEachNodeSome(t *testing.T, ports []string) {
 
 	// no known replica
 	count = 0
-	err = c.EachNode(true, func(addr string, conn redis.Conn) error {
+	err = c.EachNode(true, func(string, redis.Conn) error {
 		count++
 		return nil
 	})
@@ -215,7 +215,7 @@ func testEachNodeSomeWithReplica(t *testing.T, ports []string) {
 
 	// no known replica
 	count = 0
-	err = c.EachNode(true, func(addr string, conn redis.Conn) error {
+	err = c.EachNode(true, func(string, redis.Conn) error {
 		count++
 		return nil
 	})
@@ -282,7 +282,7 @@ func testEachNodeScanKeysWithReplica(t *testing.T, ports []string) {
 
 	// collect from primaries
 	var gotKeys []string
-	err := c.EachNode(false, func(addr string, conn redis.Conn) error {
+	err := c.EachNode(false, func(_ string, conn redis.Conn) error {
 		var cursor int
 		for {
 			var keyList []string
@@ -301,7 +301,7 @@ func testEachNodeScanKeysWithReplica(t *testing.T, ports []string) {
 
 	// collect from replicas
 	gotKeys = nil
-	err = c.EachNode(true, func(addr string, conn redis.Conn) error {
+	err = c.EachNode(true, func(_ string, conn redis.Conn) error {
 		var cursor int
 		for {
 			var keyList []string
@@ -332,11 +332,11 @@ func testLayoutRefreshWithReplica(t *testing.T, ports []string) {
 	var count int
 	c := &Cluster{
 		StartupNodes: []string{ports[0]},
-		LayoutRefresh: func(old, new [HashSlots][]string) {
-			for slot, maps := range old {
+		LayoutRefresh: func(oldLayout, newLayout [HashSlots][]string) {
+			for slot, maps := range oldLayout {
 				assert.Len(t, maps, 0, "slot %d", slot)
 			}
-			for slot, maps := range new {
+			for slot, maps := range newLayout {
 				assert.Len(t, maps, 2, "slot %d", slot)
 			}
 			count++
@@ -354,15 +354,15 @@ func testLayoutMovedWithReplica(t *testing.T, ports []string) {
 	done := make(chan bool, 1)
 	c := &Cluster{
 		StartupNodes: []string{ports[0]},
-		LayoutRefresh: func(old, new [HashSlots][]string) {
-			for slot, maps := range old {
+		LayoutRefresh: func(oldLayout, newLayout [HashSlots][]string) {
+			for slot, maps := range oldLayout {
 				if slot == 15495 { // slot of key "a"
 					assert.Len(t, maps, 1, "slot %d", slot)
 					continue
 				}
 				assert.Len(t, maps, 0, "slot %d", slot)
 			}
-			for slot, maps := range new {
+			for slot, maps := range newLayout {
 				assert.Len(t, maps, 2, "slot %d", slot)
 			}
 			atomic.AddInt64(&count, 1)
@@ -453,7 +453,7 @@ func TestClusterRefreshNodeAddresses(t *testing.T) {
 }
 
 func TestClusterRefreshAllFail(t *testing.T) {
-	s := redistest.StartMockServer(t, func(cmd string, args ...string) interface{} {
+	s := redistest.StartMockServer(t, func(string, ...string) interface{} {
 		return resp.Error("nope")
 	})
 	defer s.Close()
@@ -555,7 +555,7 @@ func testClusterClose(t *testing.T, ports []string) {
 	if err := c.Refresh(); assert.Error(t, err, "Refresh after Close") {
 		assert.Contains(t, err.Error(), "redisc: closed", "expected message")
 	}
-	if err := c.EachNode(false, func(addr string, c redis.Conn) error { return c.Err() }); assert.Error(t, err, "EachNode after Close") {
+	if err := c.EachNode(false, func(_ string, c redis.Conn) error { return c.Err() }); assert.Error(t, err, "EachNode after Close") {
 		assert.Contains(t, err.Error(), "redisc: closed", "expected message")
 	}
 
@@ -622,7 +622,7 @@ func testClusterClosedRefresh(t *testing.T, ports []string) {
 // TestGetPoolTimedOut test case where we can't get the connection because the pool
 // is full
 func TestGetPoolTimedOut(t *testing.T) {
-	s := redistest.StartMockServer(t, func(cmd string, args ...string) interface{} {
+	s := redistest.StartMockServer(t, func(string, ...string) interface{} {
 		return nil
 	})
 	defer s.Close()
@@ -656,7 +656,7 @@ func TestGetPoolTimedOut(t *testing.T) {
 // TestGetPoolWaitOnFull test that we could get the connection when the pool
 // is full and we can wait for it
 func TestGetPoolWaitOnFull(t *testing.T) {
-	s := redistest.StartMockServer(t, func(cmd string, args ...string) interface{} {
+	s := redistest.StartMockServer(t, func(string, ...string) interface{} {
 		return nil
 	})
 	defer s.Close()
@@ -711,7 +711,7 @@ func createPool(addr string, opts ...redis.DialOption) (*redis.Pool, error) {
 		Dial: func() (redis.Conn, error) {
 			return redis.Dial("tcp", addr, opts...)
 		},
-		TestOnBorrow: func(c redis.Conn, t time.Time) error {
+		TestOnBorrow: func(c redis.Conn, _ time.Time) error {
 			_, err := c.Do("PING")
 			return err
 		},

@@ -72,7 +72,7 @@ type Cluster struct {
 	// even though it is unlikely, the old and new mappings could be identical.
 	// The function may be called in a separate goroutine, it should not access
 	// shared values that are not meant to be used concurrently.
-	LayoutRefresh func(old, new [HashSlots][]string)
+	LayoutRefresh func(oldLayout, newLayout [HashSlots][]string)
 
 	mu         sync.RWMutex           // protects following fields
 	err        error                  // closed cluster error
