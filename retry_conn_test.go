@@ -22,7 +22,7 @@ func TestRetryConnAsk(t *testing.T) {
 	// test a RetryConn that receves an ASK error, but that redirects
 	// to the same address (only to validate that ASKING is properly
 	// sent first).
-	s = redistest.StartMockServer(t, func(cmd string, args ...string) interface{} {
+	s = redistest.StartMockServer(t, func(cmd string, _ ...string) interface{} {
 		switch cmd {
 		case "CLUSTER":
 			addr, port, _ := net.SplitHostPort(s.Addr)
@@ -84,7 +84,7 @@ func TestRetryConnAskDistinctServers(t *testing.T) {
 	// all slots are served by server s1, but simulate a migration on a slot
 	// and reply with ASK to s2, and make sure that s2 received the ASKING
 	// and subsequent command.
-	s1 = redistest.StartMockServer(t, func(cmd string, args ...string) interface{} {
+	s1 = redistest.StartMockServer(t, func(cmd string, _ ...string) interface{} {
 		switch cmd {
 		case "CLUSTER":
 			addr, port, _ := net.SplitHostPort(s1.Addr)
@@ -101,7 +101,7 @@ func TestRetryConnAskDistinctServers(t *testing.T) {
 	})
 	defer s1.Close()
 
-	s2 = redistest.StartMockServer(t, func(cmd string, args ...string) interface{} {
+	s2 = redistest.StartMockServer(t, func(cmd string, _ ...string) interface{} {
 		switch cmd {
 		case "GET":
 			return "ok"
@@ -136,7 +136,7 @@ func TestRetryConnTryAgain(t *testing.T) {
 	var s *redistest.MockServer
 	var tryagain int32
 
-	s = redistest.StartMockServer(t, func(cmd string, args ...string) interface{} {
+	s = redistest.StartMockServer(t, func(cmd string, _ ...string) interface{} {
 		switch cmd {
 		case "CLUSTER":
 			addr, port, _ := net.SplitHostPort(s.Addr)
@@ -289,7 +289,7 @@ func testRetryConnTriggerRefreshes(t *testing.T, ports []string) {
 		StartupNodes: []string{ports[0]},
 		DialOptions:  []redis.DialOption{redis.DialConnectTimeout(2 * time.Second)},
 		CreatePool:   createPool,
-		LayoutRefresh: func(old, new [HashSlots][]string) {
+		LayoutRefresh: func([HashSlots][]string, [HashSlots][]string) {
 			atomic.AddInt64(&count, 1)
 			select {
 			case done <- true:
@@ -350,7 +350,7 @@ func testRetryConnTriggerRefreshes(t *testing.T, ports []string) {
 
 	// verify the connections count from the servers
 	var clients int
-	err = c.EachNode(false, func(addr string, conn redis.Conn) error {
+	err = c.EachNode(false, func(_ string, conn redis.Conn) error {
 		s, err := redis.String(conn.Do("CLIENT", "LIST", "TYPE", "normal"))
 		if err != nil {
 			return err

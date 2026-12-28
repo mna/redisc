@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,7 +72,7 @@ type Cluster struct {
 	// even though it is unlikely, the old and new mappings could be identical.
 	// The function may be called in a separate goroutine, it should not access
 	// shared values that are not meant to be used concurrently.
-	LayoutRefresh func(old, new [HashSlots][]string)
+	LayoutRefresh func(oldLayout, newLayout [HashSlots][]string)
 
 	mu         sync.RWMutex           // protects following fields
 	err        error                  // closed cluster error
@@ -269,7 +270,11 @@ func (c *Cluster) getClusterSlots(addr string) ([]slotMapping, error) {
 			if _, err = redis.Scan(nodes, &addr, &port); err != nil {
 				return nil, err
 			}
-			sm.nodes = append(sm.nodes, addr+":"+strconv.Itoa(port))
+			// JoinHostPort expects an unbracketed IPv6 address.
+			if strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]") {
+				addr = addr[1 : len(addr)-1]
+			}
+			sm.nodes = append(sm.nodes, net.JoinHostPort(addr, strconv.Itoa(port)))
 		}
 
 		m = append(m, sm)

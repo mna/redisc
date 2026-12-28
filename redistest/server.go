@@ -105,25 +105,23 @@ func StartCluster(t testing.TB, w io.Writer) (func(), []string) {
 	ports := make([]string, NumClusterNodes)
 	slotsPerNode := hashSlots / NumClusterNodes
 
+	var previousPort string
 	for i := 0; i < NumClusterNodes; i++ {
 		port := getClusterFreePort(t)
 		cmd := startServerWithConfig(t, port, w, fmt.Sprintf(ClusterConfig, port))
 		cmds[i], ports[i] = cmd, port
 
 		// configure the cluster - add the slots and join
-		var meetPort string
-		if i > 0 {
-			meetPort = ports[i-1]
-		}
 		countSlots := slotsPerNode
 		if i == NumClusterNodes-1 {
 			// add all remaining slots in the last node
 			countSlots = hashSlots - (i * slotsPerNode)
 		}
 		setupClusterNode(t, port, i*slotsPerNode, countSlots)
-		if meetPort != "" {
-			joinCluster(t, port, meetPort)
+		if previousPort != "" {
+			joinCluster(t, port, previousPort)
 		}
+		previousPort = port
 	}
 
 	// wait for the cluster to catch up
@@ -136,7 +134,7 @@ func StartCluster(t testing.TB, w io.Writer) (func(), []string) {
 	}, ports
 }
 
-//nolint:deadcode,unused
+//nolint:unused
 func printClusterNodes(t testing.TB, port string) {
 	conn, err := redis.Dial("tcp", ":"+port)
 	require.NoError(t, err, "Dial to cluster node")
@@ -147,7 +145,7 @@ func printClusterNodes(t testing.TB, port string) {
 	fmt.Println(string(res.([]byte)))
 }
 
-//nolint:deadcode,unused
+//nolint:unused
 func printClusterSlots(t testing.TB, port string) {
 	conn, err := redis.Dial("tcp", ":"+port)
 	require.NoError(t, err, "Dial to cluster node")
@@ -360,7 +358,7 @@ func NewPool(_ testing.TB, addr string) *redis.Pool {
 		Dial: func() (redis.Conn, error) {
 			return redis.Dial("tcp", addr)
 		},
-		TestOnBorrow: func(c redis.Conn, t time.Time) error {
+		TestOnBorrow: func(c redis.Conn, _ time.Time) error {
 			_, err := c.Do("PING")
 			return err
 		},
