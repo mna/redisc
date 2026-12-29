@@ -20,13 +20,39 @@ import (
 // ClusterConfig is the configuration to use for servers started in
 // redis-cluster mode. The value must contain a single reference to
 // a string placeholder (%s), the port number.
-var ClusterConfig = `
+var ClusterConfig = defaultClusterConfig
+
+const defaultClusterConfig = `
+bind 127.0.0.1
 port %s
 cluster-enabled yes
 cluster-config-file nodes.%[1]s.conf
 cluster-node-timeout 5000
+# Start replication immediately and advance the offset even on an empty cluster.
+repl-diskless-sync-delay 0
+repl-ping-replica-period 1
 appendonly no
 `
+
+func clusterConfig() string {
+	if ClusterConfig != defaultClusterConfig {
+		return ClusterConfig
+	}
+
+	out, err := exec.Command("redis-server", "--version").Output()
+	if err != nil {
+		return ClusterConfig
+	}
+	var major, minor int
+	_, err = fmt.Sscanf(string(out), "Redis server v=%d.%d", &major, &minor)
+	if err != nil || major < 8 || (major == 8 && minor < 12) {
+		return ClusterConfig
+	}
+
+	// Redis 8.12+ requires an explicit opt-in for a plaintext cluster bus.
+	// Only do this for the default configuration bound to loopback.
+	return ClusterConfig + "cluster-bus-port-protected-mode no\n"
+}
 
 // NumClusterNodes is the number of nodes started in a test cluster.
 // When a cluster is started with replicas, there is 1 replica per
@@ -61,9 +87,10 @@ func StartClusterWithReplicas(t testing.TB, w io.Writer) (func(), []string) {
 	replicaPorts := make([]string, 0, len(ports))
 	replicaCmds := make([]*exec.Cmd, 0, len(ports))
 	replicaMaster := make(map[string]string)
+	conf := clusterConfig()
 	for _, master := range ports {
 		port := getClusterFreePort(t)
-		cmd := startServerWithConfig(t, port, w, fmt.Sprintf(ClusterConfig, port))
+		cmd := startServerWithConfig(t, port, w, fmt.Sprintf(conf, port))
 		joinCluster(t, port, master)
 
 		replicaPorts = append(replicaPorts, port)
@@ -106,9 +133,10 @@ func StartCluster(t testing.TB, w io.Writer) (func(), []string) {
 	slotsPerNode := hashSlots / NumClusterNodes
 
 	var previousPort string
+	conf := clusterConfig()
 	for i := 0; i < NumClusterNodes; i++ {
 		port := getClusterFreePort(t)
-		cmd := startServerWithConfig(t, port, w, fmt.Sprintf(ClusterConfig, port))
+		cmd := startServerWithConfig(t, port, w, fmt.Sprintf(conf, port))
 		cmds[i], ports[i] = cmd, port
 
 		// configure the cluster - add the slots and join
@@ -229,22 +257,21 @@ func waitForReplicas(t testing.TB, timeout time.Duration, ports ...string) bool 
 		require.NoError(t, err, "Dial")
 
 		for time.Now().Before(deadline) {
-			v, err := redis.String(conn.Do("CLUSTER", "NODES"))
-			require.NoError(t, err, "CLUSTER NODES")
-
-			ms, rs := 0, 0
-			s := bufio.NewScanner(strings.NewReader(v))
-			for s.Scan() {
-				fields := strings.Fields(s.Text())
-				if fields[7] == "connected" {
-					if strings.Contains(fields[2], "master") {
-						ms++
-					} else {
-						rs++
-					}
+			// CLUSTER NODES can report connected replicas before Redis
+			// includes them in the slot mapping used by the client.
+			slots, err := redis.Values(conn.Do("CLUSTER", "SLOTS"))
+			require.NoError(t, err, "CLUSTER SLOTS")
+			ready := len(slots) == NumClusterNodes
+			for _, slot := range slots {
+				entry, err := redis.Values(slot, nil)
+				require.NoError(t, err, "slot range")
+				// Start, end, master and one replica.
+				if len(entry) != 4 {
+					ready = false
+					break
 				}
 			}
-			if ms == NumClusterNodes && rs == NumClusterNodes {
+			if ready {
 				break
 			}
 
