@@ -10,6 +10,9 @@ jobs:
       matrix:
         go-version: [1.26.x, 1.27.x]
         redis-version: [7.4.x, 8.x]
+        include:
+          - go-version: 1.27.x
+            redis-version: valkey-9.x
     runs-on: ubuntu-latest
 
     steps:
@@ -21,7 +24,7 @@ jobs:
         with:
           go-version: ${{ matrix.go-version }}
 
-      - name: Install Redis
+      - name: Install Redis or Valkey
         uses: shogo82148/actions-setup-redis@v1
         with:
           redis-version: ${{ matrix.redis-version }}
