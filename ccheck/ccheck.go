@@ -80,82 +80,87 @@ func main() {
 	runChecks(cluster, errCh, *delayFlag, *retryConnFlag)
 }
 
-func getRetryConn(cluster *redisc.Cluster) redis.Conn {
-	c := cluster.Get()
-	c, _ = redisc.RetryConn(c, 4, 100*time.Millisecond)
-	if err := c.Err(); err != nil {
-		log.Fatalf("failed to get a connection: %v", err)
-	}
-	return c
+type checker struct {
+	cluster *redisc.Cluster
+	retry   bool
+	conn    redis.Conn
+	cache   map[string]int
+	errCh   chan<- error
 }
 
 func runChecks(cluster *redisc.Cluster, errCh chan<- error, delay time.Duration, useRetryConn bool) {
-	var c redis.Conn
-
-	cache := make(map[string]int, workingSet)
+	ck := checker{
+		cluster: cluster,
+		retry:   useRetryConn,
+		cache:   make(map[string]int, workingSet),
+		errCh:   errCh,
+	}
 	for {
-		var r, w, fr, fw, lw, naw int
-
-		if useRetryConn && c == nil {
-			c = getRetryConn(cluster)
-		} else {
-			c = cluster.Get()
-		}
-
-		key := genKey()
-
-		// read only if we know what that key should be
-		exp, ok := cache[key]
-		if ok {
-			v, err := redis.Int(c.Do("GET", key))
-			if err != nil {
-				if isNetOpError(err) {
-					c.Close()
-					c = nil
-					continue
-				}
-
-				select {
-				case errCh <- fmt.Errorf("read from slot %d failed: %v", redisc.Slot(key), err):
-				default:
-				}
-				fr = 1
-			} else {
-				r = 1
-				if exp > v {
-					lw = exp - v
-				} else if exp < v {
-					naw = v - exp
-				}
-			}
-		}
-
-		// write
-		v, err := redis.Int(c.Do("INCR", key))
-		if err != nil {
-			if isNetOpError(err) {
-				c.Close()
-				c = nil
-				continue
-			}
-
-			select {
-			case errCh <- fmt.Errorf("write to slot %d failed: %v", redisc.Slot(key), err):
-			default:
-			}
-			fw = 1
-		} else {
-			w = 1
-			cache[key] = v
-		}
-
-		if !useRetryConn {
-			c.Close()
-		}
-
-		updateStats(w, r, fw, fr, lw, naw)
+		ck.check(genKey())
 		time.Sleep(delay)
 	}
+}
+
+func (ck *checker) close() {
+	ck.conn.Close()
+	ck.conn = nil
+}
+
+func (ck *checker) check(key string) {
+	if ck.conn == nil {
+		ck.conn = ck.cluster.Get()
+		if ck.retry {
+			// Cluster.Get always returns a *redisc.Conn.
+			ck.conn, _ = redisc.RetryConn(ck.conn, 4, 100*time.Millisecond)
+		}
+	}
+
+	var r, w, fr, fw, lw, naw int
+
+	// Read only if we know what that key should be.
+	if exp, ok := ck.cache[key]; ok {
+		v, err := redis.Int(ck.conn.Do("GET", key))
+		if err != nil {
+			if ck.conn.Err() != nil || isNetOpError(err) {
+				ck.close()
+				return
+			}
+			select {
+			case ck.errCh <- fmt.Errorf("read from slot %d failed: %v", redisc.Slot(key), err):
+			default:
+			}
+			fr = 1
+		} else {
+			r = 1
+			if exp > v {
+				lw = exp - v
+			} else if exp < v {
+				naw = v - exp
+			}
+		}
+	}
+
+	v, err := redis.Int(ck.conn.Do("INCR", key))
+	if err != nil {
+		if ck.conn.Err() != nil || isNetOpError(err) {
+			ck.close()
+			return
+		}
+		select {
+		case ck.errCh <- fmt.Errorf("write to slot %d failed: %v", redisc.Slot(key), err):
+		default:
+		}
+		fw = 1
+	} else {
+		w = 1
+		ck.cache[key] = v
+	}
+
+	if !ck.retry {
+		ck.close()
+	}
+
+	updateStats(w, r, fw, fr, lw, naw)
 }
 
 func isNetOpError(err error) bool {
