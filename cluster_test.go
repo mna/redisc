@@ -16,8 +16,7 @@ import (
 )
 
 func TestStandaloneRedis(t *testing.T) {
-	cmd, port := redistest.StartServer(t, nil, "")
-	defer cmd.Process.Kill() //nolint:errcheck
+	_, port := redistest.StartServer(t, nil, "")
 	port = ":" + port
 
 	t.Run("refresh", func(t *testing.T) {

@@ -60,9 +60,9 @@ func clusterConfig() string {
 const NumClusterNodes = 3
 
 // StartServer starts a redis-server instance on a free port.
-// It returns the started *exec.Cmd and the port used. The caller
-// should make sure to stop the command. If the redis-server
-// command is not found in the PATH, the test is skipped.
+// It returns the started *exec.Cmd and the port used. The server is
+// stopped when the test ends. If the redis-server command is not
+// found in the PATH, the test is skipped.
 //
 // If w is not nil, both stdout and stderr of the server are
 // written to it. If a configuration is specified, it is supplied
@@ -73,7 +73,8 @@ func StartServer(t testing.TB, w io.Writer, conf string) (*exec.Cmd, string) {
 	}
 
 	port := getFreePort(t)
-	return startServerWithConfig(t, port, w, conf), port
+	cmd, _ := startServerWithConfig(t, port, w, conf)
+	return cmd, port
 }
 
 // StartClusterWithReplicas starts a redis cluster of NumClusterNodes with
@@ -85,16 +86,16 @@ func StartClusterWithReplicas(t testing.TB, w io.Writer) (func(), []string) {
 	mapping := getClusterNodeIDs(t, ports...)
 
 	replicaPorts := make([]string, 0, len(ports))
-	replicaCmds := make([]*exec.Cmd, 0, len(ports))
+	stops := make([]func(), 0, len(ports))
 	replicaMaster := make(map[string]string)
 	conf := clusterConfig()
 	for _, master := range ports {
 		port := getClusterFreePort(t)
-		cmd := startServerWithConfig(t, port, w, fmt.Sprintf(conf, port))
+		_, stop := startServerWithConfig(t, port, w, fmt.Sprintf(conf, port))
 		joinCluster(t, port, master)
 
 		replicaPorts = append(replicaPorts, port)
-		replicaCmds = append(replicaCmds, cmd)
+		stops = append(stops, stop)
 		replicaMaster[port] = master
 	}
 
@@ -107,8 +108,8 @@ func StartClusterWithReplicas(t testing.TB, w io.Writer) (func(), []string) {
 	require.True(t, waitForReplicas(t, 10*time.Second, append(ports, replicaPorts...)...), "wait for cluster replicas")
 
 	return func() {
-		for _, c := range replicaCmds {
-			_ = c.Process.Kill()
+		for _, stop := range stops {
+			stop()
 		}
 		fn()
 	}, append(ports, replicaPorts...)
@@ -128,7 +129,7 @@ func StartCluster(t testing.TB, w io.Writer) (func(), []string) {
 
 	const hashSlots = 16384
 
-	cmds := make([]*exec.Cmd, NumClusterNodes)
+	stops := make([]func(), NumClusterNodes)
 	ports := make([]string, NumClusterNodes)
 	slotsPerNode := hashSlots / NumClusterNodes
 
@@ -136,8 +137,8 @@ func StartCluster(t testing.TB, w io.Writer) (func(), []string) {
 	conf := clusterConfig()
 	for i := 0; i < NumClusterNodes; i++ {
 		port := getClusterFreePort(t)
-		cmd := startServerWithConfig(t, port, w, fmt.Sprintf(conf, port))
-		cmds[i], ports[i] = cmd, port
+		_, stop := startServerWithConfig(t, port, w, fmt.Sprintf(conf, port))
+		stops[i], ports[i] = stop, port
 
 		// configure the cluster - add the slots and join
 		countSlots := slotsPerNode
@@ -156,8 +157,8 @@ func StartCluster(t testing.TB, w io.Writer) (func(), []string) {
 	require.True(t, waitForCluster(t, 10*time.Second, ports...), "wait for cluster")
 
 	return func() {
-		for _, c := range cmds {
-			_ = c.Process.Kill()
+		for _, stop := range stops {
+			stop()
 		}
 	}, ports
 }
@@ -310,7 +311,7 @@ func waitForCluster(t testing.TB, timeout time.Duration, ports ...string) bool {
 	return true
 }
 
-func startServerWithConfig(t testing.TB, port string, w io.Writer, conf string) *exec.Cmd {
+func startServerWithConfig(t testing.TB, port string, w io.Writer, conf string) (*exec.Cmd, func()) {
 	var args []string
 	if conf == "" {
 		args = []string{"--port", port}
@@ -320,36 +321,70 @@ func startServerWithConfig(t testing.TB, port string, w io.Writer, conf string) 
 	c := exec.Command("redis-server", args...)
 	c.Dir = t.TempDir()
 
-	if w != nil {
-		c.Stderr = w
-		c.Stdout = w
-	}
 	if conf != "" {
 		c.Stdin = strings.NewReader(conf)
 	}
 
-	// start the server
-	require.NoError(t, c.Start(), "start redis-server")
-
-	// wait for the server to start accepting connections
-	require.True(t, waitForPort(port, 10*time.Second), "wait for redis-server")
-
+	stop, err := startServer(t, c, port, w)
+	require.NoError(t, err, "start redis-server on port %s", port)
 	t.Logf("redis-server started on port %s", port)
-	return c
+	return c, stop
 }
 
-func waitForPort(port string, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
+func startServer(t testing.TB, cmd *exec.Cmd, port string, w io.Writer) (func(), error) {
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	cmd.Stderr = cmd.Stdout
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
 
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", ":"+port, time.Second)
+	// EOF on the combined output pipe tells us the server exited before
+	// opening its port. Keep a bounded startup log even if w is nil.
+	var output bytes.Buffer
+	if w == nil {
+		w = io.Discard
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.CopyN(io.MultiWriter(&output, w), out, 32<<10)
+		if _, err := io.Copy(w, out); err != nil {
+			// A failed log writer must not block the server on a full pipe.
+			_, _ = io.Copy(io.Discard, out)
+		}
+	}()
+
+	stop := func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			<-done
+			_ = cmd.Wait()
+		}
+	}
+	// A later failure during cluster setup may skip the caller's cleanup.
+	t.Cleanup(stop)
+
+	timeout := time.NewTimer(10 * time.Second)
+	defer timeout.Stop()
+	for {
+		conn, err := net.DialTimeout("tcp", "127.0.0.1:"+port, time.Second)
 		if err == nil {
 			conn.Close()
-			return true
+			return stop, nil
 		}
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-done:
+			_ = cmd.Wait()
+			return nil, fmt.Errorf("server exited (%s): %s", cmd.ProcessState, output.String())
+		case <-timeout.C:
+			stop()
+			return nil, fmt.Errorf("timed out waiting for server: %w\n%s", err, output.String())
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
-	return false
 }
 
 func getClusterFreePort(t testing.TB) string {
