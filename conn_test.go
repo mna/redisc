@@ -3,12 +3,14 @@ package redisc
 import (
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gomodule/redigo/redis"
 	"github.com/mna/redisc/redistest"
+	"github.com/mna/redisc/redistest/resp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -382,6 +384,51 @@ func TestIsRedisError(t *testing.T) {
 	err = redis.Error("ERR some error")
 	assert.False(t, IsCrossSlot(err), "ERR")
 	assert.False(t, IsTryAgain(err), "ERR")
+}
+
+func TestParseRedirSlot(t *testing.T) {
+	for _, typ := range []string{"MOVED", "ASK"} {
+		for _, slot := range []int{0, HashSlots - 1} {
+			err := redis.Error(typ + " " + strconv.Itoa(slot) + " localhost:7000")
+			re := ParseRedir(err)
+			require.NotNil(t, re)
+			assert.Equal(t, slot, re.NewSlot)
+		}
+		for _, slot := range []string{"-1", strconv.Itoa(HashSlots), "18446744073709551616", "12x", ""} {
+			err := redis.Error(typ + " " + slot + " localhost:7000")
+			assert.Nil(t, ParseRedir(err), err)
+		}
+	}
+}
+
+func TestInvalidRedirectSlot(t *testing.T) {
+	for _, reply := range []string{"MOVED -1 localhost:7000", "ASK 16384 localhost:7000"} {
+		t.Run(reply, func(t *testing.T) {
+			s := redistest.StartMockServer(t, func(cmd string, _ ...string) interface{} {
+				if cmd == "READWRITE" {
+					return resp.OK{}
+				}
+				return resp.Error(reply)
+			})
+			defer s.Close()
+
+			c := &Cluster{}
+			c.mapping[Slot("key")] = []string{s.Addr}
+			conn := c.Get()
+			defer conn.Close()
+			// Read-only retries also look up the slot for ASK replies.
+			require.NoError(t, ReadOnlyConn(conn))
+			require.NoError(t, conn.Send("GET", "key"))
+			require.NoError(t, conn.Flush())
+			_, err := conn.Receive()
+			require.Equal(t, redis.Error(reply), err)
+
+			rc, err := RetryConn(conn, 2, 0)
+			require.NoError(t, err)
+			_, err = rc.Do("GET", "key")
+			require.Equal(t, redis.Error(reply), err)
+		})
+	}
 }
 
 func TestIPv6Redirects(t *testing.T) {
