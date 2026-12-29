@@ -13,6 +13,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
       - name: Install Go
         uses: actions/setup-go@v7
         with:
@@ -24,14 +27,16 @@ jobs:
           redis-version: ${{ matrix.redis-version }}
           auto-start: "false"
 
-      - name: Checkout code
-        uses: actions/checkout@v7
+      - name: Check integration test binaries
+        run: |
+          redis-server --version
+          redis-cli --version
 
       - name: Test
-        run: go test ./... -v -cover
+        run: go test ./... -count=1 -v -cover
 
       - name: Data Race
-        run: go test ./... -race
+        run: go test ./... -count=1 -race
 
   golangci:
     runs-on: ubuntu-latest
