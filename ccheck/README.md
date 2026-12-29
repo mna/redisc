@@ -15,6 +15,10 @@ To run the cluster:
 5. create-cluster stop
 6. create-cluster clean
 
+Use `-R` to keep a retry connection across checks. The delay set by `-d` applies after every check, including failures.
+
+The checker counts missing or lower counters as `lost` increments and unexpected increases as `noack`. Write errors include `uncertain` writes where the connection failed and the checker can't tell whether Redis applied the increment. It doesn't retry those writes.
+
 [tut]: http://redis.io/topics/cluster-tutorial
 [rubycluster]: https://github.com/antirez/redis-rb-cluster
 [redis]: https://github.com/antirez/redis
