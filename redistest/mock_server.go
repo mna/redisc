@@ -29,7 +29,12 @@ type MockServer struct {
 func StartMockServer(t *testing.T, handler func(cmd string, args ...string) interface{}) *MockServer {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err, "net.Listen")
+	return StartMockServerOn(t, l, handler)
+}
 
+// StartMockServerOn is like StartMockServer but uses the supplied TCP listener.
+// Closing the server closes the listener. Addr contains the port prefixed by ":".
+func StartMockServerOn(t *testing.T, l net.Listener, handler func(cmd string, args ...string) interface{}) *MockServer {
 	_, port, _ := net.SplitHostPort(l.Addr().String())
 	s := &MockServer{
 		Addr: ":" + port,

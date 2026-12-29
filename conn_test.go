@@ -401,21 +401,31 @@ func TestParseRedirSlot(t *testing.T) {
 	}
 }
 
+func redirectConn(t *testing.T, reply string) *Conn {
+	t.Helper()
+	s := redistest.StartMockServer(t, func(cmd string, _ ...string) interface{} {
+		if cmd == "READWRITE" {
+			return resp.OK{}
+		}
+		return resp.Error(reply)
+	})
+	t.Cleanup(s.Close)
+
+	// Suppress background discovery so only the redirect can change the route.
+	c := &Cluster{
+		refreshing:  true,
+		DialOptions: []redis.DialOption{redis.DialReadTimeout(time.Second)},
+	}
+	c.mapping[Slot("key")] = []string{"127.0.0.1" + s.Addr}
+	conn := c.Get().(*Conn)
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
 func TestInvalidRedirectSlot(t *testing.T) {
 	for _, reply := range []string{"MOVED -1 localhost:7000", "ASK 16384 localhost:7000"} {
 		t.Run(reply, func(t *testing.T) {
-			s := redistest.StartMockServer(t, func(cmd string, _ ...string) interface{} {
-				if cmd == "READWRITE" {
-					return resp.OK{}
-				}
-				return resp.Error(reply)
-			})
-			defer s.Close()
-
-			c := &Cluster{}
-			c.mapping[Slot("key")] = []string{s.Addr}
-			conn := c.Get()
-			defer conn.Close()
+			conn := redirectConn(t, reply)
 			// Read-only retries also look up the slot for ASK replies.
 			require.NoError(t, ReadOnlyConn(conn))
 			require.NoError(t, conn.Send("GET", "key"))
@@ -428,6 +438,22 @@ func TestInvalidRedirectSlot(t *testing.T) {
 			_, err = rc.Do("GET", "key")
 			require.Equal(t, redis.Error(reply), err)
 		})
+	}
+}
+
+func TestReceiveMoved(t *testing.T) {
+	slot := Slot("key")
+	for addr, want := range map[string]string{
+		"::1:19002": "[::1]:19002",
+		":19002":    "127.0.0.1:19002",
+	} {
+		reply := "MOVED " + strconv.Itoa(slot) + " " + addr
+		conn := redirectConn(t, reply)
+		require.NoError(t, conn.Send("GET", "key"))
+		require.NoError(t, conn.Flush())
+		_, err := conn.ReceiveWithTimeout(time.Second)
+		require.Equal(t, redis.Error(reply), err)
+		assert.Equal(t, []string{want}, conn.cluster.mapping[slot])
 	}
 }
 
