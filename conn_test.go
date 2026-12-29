@@ -98,31 +98,30 @@ func testReadOnlyWithRandomConn(t *testing.T, c *Cluster, replicas []string) {
 	assertBoundTo(t, conn, replicas)
 }
 
+// WAIT applies to the writes made on this connection. Seeing the replica
+// in CLUSTER SLOTS doesn't mean it has received those writes yet.
+func waitForReplication(t *testing.T, conn redis.Conn) {
+	t.Helper()
+	n, err := redis.Int(conn.Do("WAIT", 1, 5000))
+	require.NoError(t, err, "WAIT")
+	require.Equal(t, 1, n, "replica did not acknowledge the write")
+}
+
 func testReadWriteFromReplica(t *testing.T, c *Cluster, replicas []string) {
 	conn1 := c.Get()
 	defer conn1.Close()
 
 	_, err := conn1.Do("SET", "k1", "a")
-	assert.NoError(t, err, "SET on master")
+	require.NoError(t, err, "SET on master")
+	waitForReplication(t, conn1)
 
 	conn2 := c.Get().(*Conn)
 	defer conn2.Close()
-	_ = ReadOnlyConn(conn2)
+	require.NoError(t, ReadOnlyConn(conn2))
 
-	// can read the key from the replica (may take a moment to replicate,
-	// so retry a few times)
-	var got string
-	deadline := time.Now().Add(100 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		got, err = redis.String(conn2.Do("GET", "k1"))
-		if err != nil && got == "a" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if assert.NoError(t, err, "GET from replica") {
-		assert.Equal(t, "a", got, "expected value")
-	}
+	got, err := redis.String(conn2.Do("GET", "k1"))
+	require.NoError(t, err, "GET from replica")
+	assert.Equal(t, "a", got, "expected value")
 
 	// bound address should be a replica
 	assertBoundTo(t, conn2, replicas)

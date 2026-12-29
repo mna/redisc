@@ -5,8 +5,10 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math/rand"
 	"net"
@@ -40,12 +42,16 @@ const (
 	keySpace   = 10000
 )
 
-var (
-	mu sync.Mutex
-
+type stats struct {
 	writes, reads             int
 	failedWrites, failedReads int
 	lostWrites, noAckWrites   int
+	uncertainWrites           int
+}
+
+var (
+	mu     sync.Mutex
+	totals stats
 )
 
 func main() {
@@ -80,97 +86,114 @@ func main() {
 	runChecks(cluster, errCh, *delayFlag, *retryConnFlag)
 }
 
-func getRetryConn(cluster *redisc.Cluster) redis.Conn {
-	c := cluster.Get()
-	c, _ = redisc.RetryConn(c, 4, 100*time.Millisecond)
-	if err := c.Err(); err != nil {
-		log.Fatalf("failed to get a connection: %v", err)
-	}
-	return c
+type checker struct {
+	cluster *redisc.Cluster
+	retry   bool
+	conn    redis.Conn
+	cache   map[string]int
+	errCh   chan<- error
 }
 
 func runChecks(cluster *redisc.Cluster, errCh chan<- error, delay time.Duration, useRetryConn bool) {
-	var c redis.Conn
-
-	cache := make(map[string]int, workingSet)
+	ck := checker{
+		cluster: cluster,
+		retry:   useRetryConn,
+		cache:   make(map[string]int, workingSet),
+		errCh:   errCh,
+	}
 	for {
-		var r, w, fr, fw, lw, naw int
-
-		if useRetryConn && c == nil {
-			c = getRetryConn(cluster)
-		} else {
-			c = cluster.Get()
-		}
-
-		key := genKey()
-
-		// read only if we know what that key should be
-		exp, ok := cache[key]
-		if ok {
-			v, err := redis.Int(c.Do("GET", key))
-			if err != nil {
-				if isNetOpError(err) {
-					c.Close()
-					c = nil
-					continue
-				}
-
-				select {
-				case errCh <- fmt.Errorf("read from slot %d failed: %v", redisc.Slot(key), err):
-				default:
-				}
-				fr = 1
-			} else {
-				r = 1
-				if exp > v {
-					lw = exp - v
-				} else if exp < v {
-					naw = v - exp
-				}
-			}
-		}
-
-		// write
-		v, err := redis.Int(c.Do("INCR", key))
-		if err != nil {
-			if isNetOpError(err) {
-				c.Close()
-				c = nil
-				continue
-			}
-
-			select {
-			case errCh <- fmt.Errorf("write to slot %d failed: %v", redisc.Slot(key), err):
-			default:
-			}
-			fw = 1
-		} else {
-			w = 1
-			cache[key] = v
-		}
-
-		if !useRetryConn {
-			c.Close()
-		}
-
-		updateStats(w, r, fw, fr, lw, naw)
+		updateStats(ck.check(genKey()))
 		time.Sleep(delay)
 	}
 }
 
-func isNetOpError(err error) bool {
-	_, ok := err.(*net.OpError)
-	return ok
+func (ck *checker) close() {
+	ck.conn.Close()
+	ck.conn = nil
 }
 
-func updateStats(deltas ...int) {
+func (ck *checker) check(key string) (s stats) {
+	if ck.conn == nil {
+		ck.conn = ck.cluster.Get()
+		if ck.retry {
+			// Cluster.Get always returns a *redisc.Conn.
+			ck.conn, _ = redisc.RetryConn(ck.conn, 4, 100*time.Millisecond)
+		}
+	}
+
+	if !ck.retry {
+		defer ck.close()
+	}
+
+	// Read only if we know what that key should be.
+	if exp, ok := ck.cache[key]; ok {
+		v, err := redis.Int(ck.conn.Do("GET", key))
+		if errors.Is(err, redis.ErrNil) {
+			// A missing counter has lost all previously observed increments.
+			v, err = 0, nil
+		}
+		if err != nil {
+			s.failedReads++
+			if ck.reportError("read", key, err) {
+				return s
+			}
+		} else {
+			s.reads++
+			if exp > v {
+				s.lostWrites = exp - v
+			} else {
+				s.noAckWrites = v - exp
+			}
+			// Don't count the same difference again if INCR fails.
+			ck.cache[key] = v
+		}
+	}
+
+	v, err := redis.Int(ck.conn.Do("INCR", key))
+	if err != nil {
+		s.failedWrites++
+		// A lost reply does not tell us whether INCR ran. Never replay it.
+		if isIOError(ck.conn.Err()) {
+			s.uncertainWrites++
+		}
+		ck.reportError("write", key, err)
+	} else {
+		s.writes++
+		ck.cache[key] = v
+	}
+	return s
+}
+
+// reportError returns true if the connection can no longer be used.
+func (ck *checker) reportError(op, key string, err error) bool {
+	select {
+	case ck.errCh <- fmt.Errorf("%s on slot %d failed: %w", op, redisc.Slot(key), err):
+	default:
+	}
+	if ck.conn.Err() == nil && !isIOError(err) {
+		return false
+	}
+	if ck.retry {
+		ck.close()
+	}
+	return true
+}
+
+func isIOError(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed)
+}
+
+func updateStats(s stats) {
 	mu.Lock()
-	writes += deltas[0]
-	reads += deltas[1]
-	failedWrites += deltas[2]
-	failedReads += deltas[3]
-	lostWrites += deltas[4]
-	noAckWrites += deltas[5]
+	totals.writes += s.writes
+	totals.reads += s.reads
+	totals.failedWrites += s.failedWrites
+	totals.failedReads += s.failedReads
+	totals.lostWrites += s.lostWrites
+	totals.noAckWrites += s.noAckWrites
+	totals.uncertainWrites += s.uncertainWrites
 	mu.Unlock()
 }
 
@@ -185,11 +208,10 @@ func printErr(errCh <-chan error) {
 func printStats() {
 	for range time.Tick(time.Second) {
 		mu.Lock()
-		w, r := writes, reads
-		fw, fr := failedWrites, failedReads
-		lw, naw := lostWrites, noAckWrites
+		s := totals
 		mu.Unlock()
-		fmt.Printf("%d R (%d err) | %d W (%d err) | %d lost | %d noack\n", r, fr, w, fw, lw, naw)
+		fmt.Printf("%d R (%d err) | %d W (%d err, %d uncertain) | %d lost | %d noack\n",
+			s.reads, s.failedReads, s.writes, s.failedWrites, s.uncertainWrites, s.lostWrites, s.noAckWrites)
 	}
 }
 

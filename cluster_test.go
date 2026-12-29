@@ -16,8 +16,7 @@ import (
 )
 
 func TestStandaloneRedis(t *testing.T) {
-	cmd, port := redistest.StartServer(t, nil, "")
-	defer cmd.Process.Kill() //nolint:errcheck
+	_, port := redistest.StartServer(t, nil, "")
 	port = ":" + port
 
 	t.Run("refresh", func(t *testing.T) {
@@ -277,6 +276,8 @@ func testEachNodeScanKeysWithReplica(t *testing.T, ports []string) {
 		keys[i] = k
 		_, err := conn.Do("SET", k, i)
 		require.NoError(t, err)
+		// The next key may redirect this connection to another primary.
+		waitForReplication(t, conn)
 	}
 	conn.Close() // close it now so it does not show up as in use in stats
 
@@ -737,10 +738,10 @@ func waitForClusterRefresh(cluster *Cluster, fn func()) {
 }
 
 type redisCmd struct {
-	name   string
-	args   redis.Args
-	resp   interface{} // if resp is of type lenResult, asserts that there is a result at least this long
-	errMsg string
+	name       string
+	args       redis.Args
+	resp       interface{} // if resp is of type lenResult, asserts that there is a result at least this long
+	errPattern string
 }
 
 type lenResult int
@@ -759,7 +760,8 @@ func TestCommands(t *testing.T) {
 			{"AUTH", redis.Args{"pwd"}, nil, "AUTH"},
 			{"ECHO", redis.Args{"a"}, []byte("a"), ""},
 			{"PING", nil, "PONG", ""},
-			{"SELECT", redis.Args{1}, nil, "ERR SELECT is not allowed in cluster mode"},
+			// Valkey 9 reports the unavailable database index for SELECT and MOVE.
+			{"SELECT", redis.Args{1}, nil, "^ERR (SELECT is not allowed in cluster mode|DB index is out of range)$"},
 			{"QUIT", nil, "OK", ""},
 		},
 		"hashes": {
@@ -794,7 +796,7 @@ func TestCommands(t *testing.T) {
 			{"EXPIRE", redis.Args{"k1", 10}, int64(1), ""},
 			{"EXPIREAT", redis.Args{"k1", time.Now().Add(time.Hour).Unix()}, int64(1), ""},
 			{"KEYS", redis.Args{"z*"}, []interface{}{}, ""}, // KEYS is supported, but uses a random node and returns keys from that node (undeterministic)
-			{"MOVE", redis.Args{"k1", 2}, nil, "ERR MOVE is not allowed in cluster mode"},
+			{"MOVE", redis.Args{"k1", 2}, nil, "^ERR (MOVE is not allowed in cluster mode|DB index is out of range)$"},
 			{"PERSIST", redis.Args{"k1"}, int64(1), ""},
 			{"PEXPIRE", redis.Args{"k1", 10000}, int64(1), ""},
 			{"PEXPIREAT", redis.Args{"k1", time.Now().Add(time.Hour).UnixNano() / int64(time.Millisecond)}, int64(1), ""},
@@ -1041,9 +1043,9 @@ func runCommands(t *testing.T, c *Cluster, cmds []redisCmd, wg *sync.WaitGroup) 
 	for _, cmd := range cmds {
 		conn := c.Get()
 		res, err := conn.Do(cmd.name, cmd.args...)
-		if cmd.errMsg != "" {
+		if cmd.errPattern != "" {
 			if assert.Error(t, err, cmd.name) {
-				assert.Contains(t, err.Error(), cmd.errMsg, cmd.name)
+				assert.Regexp(t, cmd.errPattern, err.Error(), cmd.name)
 			}
 		} else {
 			assert.NoError(t, err, cmd.name)
