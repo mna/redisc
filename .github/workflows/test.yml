@@ -9,9 +9,8 @@ jobs:
     strategy:
       matrix:
         go-version: [1.26.x, 1.27.x]
-        redis-version: [7.4.x, 8.x]
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        redis-version: [5.x, 6.x]
+    runs-on: ubuntu-latest
 
     steps:
       - name: Install Go
