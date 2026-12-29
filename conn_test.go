@@ -432,7 +432,6 @@ func TestInvalidRedirectSlot(t *testing.T) {
 }
 
 func TestIPv6Redirects(t *testing.T) {
-	c := &Conn{boundAddr: "[::1]:19000"}
 	for _, typ := range []string{"MOVED", "ASK"} {
 		for addr, want := range map[string]string{
 			"::1:19002":          "[::1]:19002",
@@ -447,9 +446,24 @@ func TestIPv6Redirects(t *testing.T) {
 			require.NotNil(t, re)
 			assert.Equal(t, want, re.Addr)
 			assert.Equal(t, err.Error(), re.Error())
-			if addr == ":19002" {
-				assert.Equal(t, "[::1]:19002", c.parseRedir(err).Addr)
-			}
+		}
+	}
+}
+
+func TestRedirectHost(t *testing.T) {
+	for _, tc := range []struct{ source, target, want string }{
+		{"[::1]:19000", ":19002", "[::1]:19002"},
+		{"192.0.2.1:19000", ":19002", "192.0.2.1:19002"},
+		{"source.example:19000", ":19002", "source.example:19002"},
+		{"source.example:19000", "other.example:19002", "other.example:19002"},
+	} {
+		c := &Conn{boundAddr: tc.source}
+		for _, typ := range []string{"MOVED", "ASK"} {
+			err := redis.Error(typ + " 12182 " + tc.target)
+			re := c.parseRedir(err)
+			require.NotNil(t, re)
+			assert.Equal(t, tc.want, re.Addr, "%s from %s", err, tc.source)
+			assert.Equal(t, err.Error(), re.Error())
 		}
 	}
 }
