@@ -3,12 +3,14 @@ package redisc
 import (
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gomodule/redigo/redis"
 	"github.com/mna/redisc/redistest"
+	"github.com/mna/redisc/redistest/resp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -382,4 +384,112 @@ func TestIsRedisError(t *testing.T) {
 	err = redis.Error("ERR some error")
 	assert.False(t, IsCrossSlot(err), "ERR")
 	assert.False(t, IsTryAgain(err), "ERR")
+}
+
+func TestParseRedirSlot(t *testing.T) {
+	for _, typ := range []string{"MOVED", "ASK"} {
+		for _, slot := range []int{0, HashSlots - 1} {
+			err := redis.Error(typ + " " + strconv.Itoa(slot) + " localhost:7000")
+			re := ParseRedir(err)
+			require.NotNil(t, re)
+			assert.Equal(t, slot, re.NewSlot)
+		}
+		for _, slot := range []string{"-1", strconv.Itoa(HashSlots), "18446744073709551616", "12x", ""} {
+			err := redis.Error(typ + " " + slot + " localhost:7000")
+			assert.Nil(t, ParseRedir(err), err)
+		}
+	}
+}
+
+func redirectConn(t *testing.T, reply string) *Conn {
+	t.Helper()
+	s := redistest.StartMockServer(t, func(cmd string, _ ...string) interface{} {
+		if cmd == "READWRITE" {
+			return resp.OK{}
+		}
+		return resp.Error(reply)
+	})
+	t.Cleanup(s.Close)
+
+	// Suppress background discovery so only the redirect can change the route.
+	c := &Cluster{
+		refreshing:  true,
+		DialOptions: []redis.DialOption{redis.DialReadTimeout(time.Second)},
+	}
+	c.mapping[Slot("key")] = []string{"127.0.0.1" + s.Addr}
+	conn := c.Get().(*Conn)
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+func TestInvalidRedirectSlot(t *testing.T) {
+	for _, reply := range []string{"MOVED -1 localhost:7000", "ASK 16384 localhost:7000"} {
+		t.Run(reply, func(t *testing.T) {
+			conn := redirectConn(t, reply)
+			// Read-only retries also look up the slot for ASK replies.
+			require.NoError(t, ReadOnlyConn(conn))
+			require.NoError(t, conn.Send("GET", "key"))
+			require.NoError(t, conn.Flush())
+			_, err := conn.Receive()
+			require.Equal(t, redis.Error(reply), err)
+
+			rc, err := RetryConn(conn, 2, 0)
+			require.NoError(t, err)
+			_, err = rc.Do("GET", "key")
+			require.Equal(t, redis.Error(reply), err)
+		})
+	}
+}
+
+func TestReceiveMoved(t *testing.T) {
+	slot := Slot("key")
+	for addr, want := range map[string]string{
+		"::1:19002": "[::1]:19002",
+		":19002":    "127.0.0.1:19002",
+	} {
+		reply := "MOVED " + strconv.Itoa(slot) + " " + addr
+		conn := redirectConn(t, reply)
+		require.NoError(t, conn.Send("GET", "key"))
+		require.NoError(t, conn.Flush())
+		_, err := conn.ReceiveWithTimeout(time.Second)
+		require.Equal(t, redis.Error(reply), err)
+		assert.Equal(t, []string{want}, conn.cluster.mapping[slot])
+	}
+}
+
+func TestIPv6Redirects(t *testing.T) {
+	for _, typ := range []string{"MOVED", "ASK"} {
+		for addr, want := range map[string]string{
+			"::1:19002":          "[::1]:19002",
+			"2001:db8::a:6379":   "[2001:db8::a]:6379",
+			"[::1]:19002":        "[::1]:19002",
+			"127.0.0.1:6379":     "127.0.0.1:6379",
+			"redis.example:6379": "redis.example:6379",
+			":19002":             ":19002",
+		} {
+			err := redis.Error(typ + " 12182 " + addr)
+			re := ParseRedir(err)
+			require.NotNil(t, re)
+			assert.Equal(t, want, re.Addr)
+			assert.Equal(t, err.Error(), re.Error())
+		}
+	}
+}
+
+func TestRedirectHost(t *testing.T) {
+	for _, tc := range []struct{ source, target, want string }{
+		{"[::1]:19000", ":19002", "[::1]:19002"},
+		{"192.0.2.1:19000", ":19002", "192.0.2.1:19002"},
+		{"source.example:19000", ":19002", "source.example:19002"},
+		{"source.example:19000", "other.example:19002", "other.example:19002"},
+	} {
+		c := &Conn{boundAddr: tc.source}
+		for _, typ := range []string{"MOVED", "ASK"} {
+			err := redis.Error(typ + " 12182 " + tc.target)
+			re := c.parseRedir(err)
+			require.NotNil(t, re)
+			assert.Equal(t, tc.want, re.Addr, "%s from %s", err, tc.source)
+			assert.Equal(t, err.Error(), re.Error())
+		}
+	}
 }

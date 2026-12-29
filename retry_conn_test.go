@@ -4,6 +4,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +15,56 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRetryConnRedirectAddress(t *testing.T) {
+	for _, tc := range []struct{ typ, host, listen string }{
+		{"MOVED", "::1", "[::1]:0"},
+		{"ASK", "::1", "[::1]:0"},
+		{"MOVED", "", "127.0.0.1:0"},
+		{"ASK", "", "127.0.0.1:0"},
+	} {
+		t.Run(tc.typ+"/"+tc.host+":port", func(t *testing.T) {
+			l, err := net.Listen("tcp", tc.listen)
+			if err != nil && tc.host == "::1" {
+				t.Skipf("IPv6 loopback unavailable: %v", err)
+			}
+			require.NoError(t, err)
+
+			var mu sync.Mutex
+			var commands [][]string
+			dst := redistest.StartMockServerOn(t, l, func(cmd string, args ...string) interface{} {
+				mu.Lock()
+				commands = append(commands, append([]string{cmd}, args...))
+				mu.Unlock()
+				if cmd == "ASKING" {
+					return resp.OK{}
+				}
+				return "value"
+			})
+			t.Cleanup(dst.Close)
+
+			slot := Slot("key")
+			conn := redirectConn(t, tc.typ+" "+strconv.Itoa(slot)+" "+tc.host+dst.Addr)
+			original := conn.cluster.mapping[slot][0]
+			rc, err := RetryConn(conn, 2, 0)
+			require.NoError(t, err)
+			v, err := redis.String(rc.Do("GET", "key"))
+			require.NoError(t, err)
+			assert.Equal(t, "value", v)
+			assert.Equal(t, l.Addr().String(), conn.boundAddr)
+
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.typ == "ASK" {
+				assert.Equal(t, []string{original}, conn.cluster.mapping[slot])
+				assert.Equal(t, [][]string{{"ASKING"}, {"GET", "key"}}, commands)
+			} else {
+				assert.Equal(t, []string{l.Addr().String()}, conn.cluster.mapping[slot])
+				assert.Equal(t, [][]string{{"GET", "key"}}, commands)
+			}
+		})
+	}
+}
 
 func TestRetryConnAsk(t *testing.T) {
 	var s *redistest.MockServer

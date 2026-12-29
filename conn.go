@@ -3,6 +3,7 @@ package redisc
 import (
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -91,8 +92,8 @@ func IsCrossSlot(err error) bool {
 	return isRedisErr(err, "CROSSSLOT")
 }
 
-// ParseRedir parses err into a RedirError. If err is not a MOVED or ASK error
-// or if it is nil, it returns nil.
+// ParseRedir returns a RedirError for a MOVED or ASK error with a valid
+// slot number. It returns nil otherwise.
 func ParseRedir(err error) *RedirError {
 	re, ok := err.(redis.Error)
 	if !ok {
@@ -103,15 +104,34 @@ func ParseRedir(err error) *RedirError {
 		return nil
 	}
 	slot, err := strconv.Atoi(parts[1])
-	if err != nil {
+	if err != nil || slot < 0 || slot >= HashSlots {
 		return nil
+	}
+	// Redis sends IPv6 literals without brackets in MOVED and ASK replies.
+	addr := parts[2]
+	if i := strings.LastIndexByte(addr, ':'); i > 0 && net.ParseIP(addr[:i]) != nil {
+		addr = net.JoinHostPort(addr[:i], addr[i+1:])
 	}
 	return &RedirError{
 		Type:    parts[0],
 		NewSlot: slot,
-		Addr:    parts[2],
+		Addr:    addr,
 		raw:     re.Error(),
 	}
+}
+
+func (c *Conn) parseRedir(err error) *RedirError {
+	re := ParseRedir(err)
+	// An empty host refers to the node that sent the redirect.
+	if re != nil && strings.HasPrefix(re.Addr, ":") && strings.Count(re.Addr, ":") == 1 {
+		c.mu.Lock()
+		host, _, err := net.SplitHostPort(c.boundAddr)
+		c.mu.Unlock()
+		if err == nil {
+			re.Addr = net.JoinHostPort(host, re.Addr[1:])
+		}
+	}
+	return re
 }
 
 // binds the connection to a specific node, the one holding the slot or a
@@ -261,10 +281,8 @@ func (c *Conn) DoWithTimeout(timeout time.Duration, cmd string, args ...interfac
 		return nil, errors.New("redisc: connection does not support ConnWithTimeout")
 	}
 	// handle redirections, if any
-	if re := ParseRedir(err); re != nil {
-		if re.Type == "MOVED" {
-			c.cluster.needsRefresh(re)
-		}
+	if re := c.parseRedir(err); re != nil && re.Type == "MOVED" {
+		c.cluster.needsRefresh(re)
 	}
 	return v, err
 }
@@ -306,10 +324,8 @@ func (c *Conn) ReceiveWithTimeout(timeout time.Duration) (v interface{}, err err
 		return nil, errors.New("redisc: connection does not support ConnWithTimeout")
 	}
 	// handle redirections, if any
-	if re := ParseRedir(err); re != nil {
-		if re.Type == "MOVED" {
-			c.cluster.needsRefresh(re)
-		}
+	if re := c.parseRedir(err); re != nil && re.Type == "MOVED" {
+		c.cluster.needsRefresh(re)
 	}
 	return v, err
 }

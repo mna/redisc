@@ -51,7 +51,7 @@ func (rc *retryConn) do(cmd string, args ...interface{}) (interface{}, error) {
 		}
 
 		v, err := rc.c.Do(cmd, args...)
-		re := ParseRedir(err)
+		re := rc.c.parseRedir(err)
 		if re == nil {
 			if IsTryAgain(err) {
 				// handle retry
