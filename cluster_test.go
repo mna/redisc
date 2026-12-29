@@ -277,6 +277,8 @@ func testEachNodeScanKeysWithReplica(t *testing.T, ports []string) {
 		keys[i] = k
 		_, err := conn.Do("SET", k, i)
 		require.NoError(t, err)
+		// The next key may redirect this connection to another primary.
+		waitForReplication(t, conn)
 	}
 	conn.Close() // close it now so it does not show up as in use in stats
 
