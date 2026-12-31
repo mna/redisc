@@ -255,6 +255,9 @@ func (c *Cluster) getClusterSlots(addr string) ([]slotMapping, error) {
 		if err != nil {
 			return nil, err
 		}
+		if start < 0 || start > end || end >= HashSlots {
+			return nil, errors.New("redisc: invalid slot range in CLUSTER SLOTS reply")
+		}
 
 		sm := slotMapping{start: start, end: end}
 		// store the master address and all replicas

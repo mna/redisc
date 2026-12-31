@@ -452,6 +452,26 @@ func TestClusterRefreshNodeAddresses(t *testing.T) {
 	}, c.mapping[0])
 }
 
+func TestClusterRefreshInvalidSlotRange(t *testing.T) {
+	node := resp.Array{"127.0.0.1", int64(7000)}
+	for _, r := range []struct{ start, end int64 }{
+		{1, HashSlots},
+		{-1, 0},
+		{2, 1},
+	} {
+		reply := resp.Array{
+			resp.Array{int64(0), int64(0), node},
+			resp.Array{r.start, r.end, node},
+		}
+		s := redistest.StartMockServer(t, func(string, ...string) interface{} { return reply })
+		c := &Cluster{StartupNodes: []string{s.Addr}}
+		assert.Error(t, c.Refresh(), "range %d..%d", r.start, r.end)
+		assert.Nil(t, c.mapping[0], "partially applied invalid reply")
+		s.Close()
+		require.NoError(t, c.Close())
+	}
+}
+
 func TestClusterRefreshAllFail(t *testing.T) {
 	s := redistest.StartMockServer(t, func(string, ...string) interface{} {
 		return resp.Error("nope")
