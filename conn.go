@@ -91,8 +91,7 @@ func IsCrossSlot(err error) bool {
 	return isRedisErr(err, "CROSSSLOT")
 }
 
-// ParseRedir parses err into a RedirError. If err is not a MOVED or ASK error
-// or if it is nil, it returns nil.
+// ParseRedir returns nil unless err is a MOVED or ASK error with a valid slot.
 func ParseRedir(err error) *RedirError {
 	re, ok := err.(redis.Error)
 	if !ok {
@@ -103,7 +102,7 @@ func ParseRedir(err error) *RedirError {
 		return nil
 	}
 	slot, err := strconv.Atoi(parts[1])
-	if err != nil {
+	if err != nil || slot < 0 || slot >= HashSlots {
 		return nil
 	}
 	return &RedirError{
