@@ -369,6 +369,13 @@ func TestConnClose(t *testing.T) {
 	}
 }
 
+func TestParseRedirSlotBounds(t *testing.T) {
+	assert.Nil(t, ParseRedir(redis.Error("MOVED -1 127.0.0.1:7000")))
+	assert.NotNil(t, ParseRedir(redis.Error("MOVED 0 127.0.0.1:7000")))
+	assert.NotNil(t, ParseRedir(redis.Error("ASK 16383 127.0.0.1:7000")))
+	assert.Nil(t, ParseRedir(redis.Error("MOVED 16384 127.0.0.1:7000")))
+}
+
 func TestIsRedisError(t *testing.T) {
 	err := error(redis.Error("CROSSSLOT some message"))
 	assert.True(t, IsCrossSlot(err), "CrossSlot")

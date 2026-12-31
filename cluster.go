@@ -199,6 +199,8 @@ func (c *Cluster) refresh(bg bool) error {
 // was found for the slot, or because a MOVED error was received.
 func (c *Cluster) needsRefresh(re *RedirError) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	if re != nil {
 		// update the mapping only if the address has changed, so that if a
 		// READONLY replica read returns a MOVED to a master, it doesn't overwrite
@@ -211,7 +213,6 @@ func (c *Cluster) needsRefresh(re *RedirError) {
 			c.mapping[re.NewSlot] = []string{re.Addr}
 		} else {
 			// no refresh needed, the mapping already points to this address
-			c.mu.Unlock()
 			return
 		}
 	}
@@ -222,7 +223,6 @@ func (c *Cluster) needsRefresh(re *RedirError) {
 		c.refreshing = true
 		go c.refresh(true) //nolint:errcheck
 	}
-	c.mu.Unlock()
 }
 
 type slotMapping struct {
@@ -254,6 +254,9 @@ func (c *Cluster) getClusterSlots(addr string) ([]slotMapping, error) {
 		slotRange, err = redis.Scan(slotRange, &start, &end)
 		if err != nil {
 			return nil, err
+		}
+		if start < 0 || start > end || end >= HashSlots {
+			return nil, errors.New("redisc: invalid slot range in CLUSTER SLOTS reply")
 		}
 
 		sm := slotMapping{start: start, end: end}
